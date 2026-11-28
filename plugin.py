@@ -1,8 +1,8 @@
 """
-<plugin key="WeatherInfo" name="Weather Info" author="MadPatrick" version="1.4.0" externallink="https://buienradar.nl" wikilink="https://github.com/MadPatrick/domoticz_rainforecast">
+<plugin key="WeatherInfo" name="Weather Info" author="MadPatrick" version="1.4.1" externallink="https://buienradar.nl" wikilink="https://github.com/MadPatrick/domoticz_rainforecast">
     <description>
         <h2>Weather Info (Buienradar)</h2>
-        <p><strong>Version:</strong> 1.4.0</p>
+        <p><strong>Version:</strong> 1.4.1</p>
         <p>Retrieves the upcoming rainfall forecast and the current weather conditions
         (nearest weather station) from Buienradar, and updates three Domoticz devices:</p>
         <ul>
@@ -77,6 +77,10 @@ UNIT_TEMP = 3
 ICON_ZIP = "weatherinfo_icons.zip"
 ICON_NAME = "weatherinfo"
 RAIN_STEP_MINUTES = 5
+RAIN_FORECAST_MINUTES = 120  # the raintext feed covers the next 2 hours
+# Radar values below 0.1 mm/h (raw < 77) are noise: show them as dry.
+RAIN_MIN_RAW = 77
+WEATHER_MAX_AGE = 60 * 60    # seconds; older station data is not shown
 LANGUAGE_TEXTS = {
     "EN": {
         "raining_now": "Raining now",
@@ -84,6 +88,7 @@ LANGUAGE_TEXTS = {
         "rain_expected_at": "rain expected at",
         "dry_for_now": "Dry for now",
         "range_word": "to",
+        "unit": "mm/h",
     },
     "NL": {
         "raining_now": "Het regent nu",
@@ -91,6 +96,7 @@ LANGUAGE_TEXTS = {
         "rain_expected_at": "regen verwacht om",
         "dry_for_now": "Voorlopig droog",
         "range_word": "tot",
+        "unit": "mm/u",
     },
 }
 
@@ -213,7 +219,8 @@ def parse_manual_coordinate(value: Optional[str], label: str) -> Tuple[Optional[
         return None, f"Invalid {label} in hardware settings."
     return normalized, None
 
-def http_get_with_retry(url: str, timeout: int = 10, retries: int = 3, retry_delay: float = 3.0) -> str:
+def http_get_with_retry(url: str, timeout: int = 10, retries: int = 3, retry_delay: float = 3.0,
+                        stop_event: Optional[threading.Event] = None) -> str:
     """GET a URL, retrying on transient server errors (5xx) and connection issues.
 
     The Buienradar feeds occasionally return 502/503/504 for a few seconds.
@@ -231,18 +238,18 @@ def http_get_with_retry(url: str, timeout: int = 10, retries: int = 3, retry_del
         except urllib.error.URLError:
             if attempt >= retries:
                 raise
-        time.sleep(retry_delay * attempt)
+        if stop_event is not None:
+            if stop_event.wait(retry_delay * attempt):
+                raise urllib.error.URLError("plugin is stopping")
+        else:
+            time.sleep(retry_delay * attempt)
         attempt += 1
 
-def build_status(prefix: str, mm_now: float, mm_max: Optional[float], range_word: str):
+def build_status(prefix: str, mm_now: float, mm_max: Optional[float], range_word: str, unit: str) -> str:
     if mm_max is not None and mm_max > mm_now:
-        html = (f"{prefix} <font color='yellow'>{fmt(mm_now)}</font> {range_word} "
-                f"<font color='yellow'>{fmt(mm_max)} mm/u</font>")
-        text = f"{prefix} {fmt(mm_now)} {range_word} {fmt(mm_max)} mm/u"
-    else:
-        html = f"{prefix} <font color='yellow'>{fmt(mm_now)} mm/u</font>"
-        text = f"{prefix} {fmt(mm_now)} mm/u"
-    return html, text
+        return (f"{prefix} <font color='yellow'>{fmt(mm_now)}</font> {range_word} "
+                f"<font color='yellow'>{fmt(mm_max)} {unit}</font>")
+    return f"{prefix} <font color='yellow'>{fmt(mm_now)} {unit}</font>"
 
 def rain_amount_for_interval(rain_values, interval_minutes: int) -> float:
     if not rain_values or interval_minutes <= 0:
@@ -272,6 +279,8 @@ def parse_buienradar(data: str):
     max_soon_raw  = 0
     first_rain_at = ""
     max_raw       = 0
+    # rain_values keeps every radar value for the rain total; the status
+    # (now / soon / expected at) ignores values below RAIN_MIN_RAW.
 
     for line in data.splitlines():
         line = line.strip()
@@ -283,8 +292,9 @@ def parse_buienradar(data: str):
         except ValueError:
             continue
         time_str = parts[1].strip() if len(parts) > 1 else ""
-        mm = raw_to_mm(raw)
-        rain_values.append(mm)
+        rain_values.append(raw_to_mm(raw))
+        if raw < RAIN_MIN_RAW:
+            raw = 0
 
         if counter <= 1:
             if raw > max_now_raw:
@@ -305,7 +315,6 @@ def parse_buienradar(data: str):
         "rain_values":   rain_values,
         "max_now_raw":   max_now_raw,
         "max_soon_raw":  max_soon_raw,
-        "max_raw":       max_raw,
         "first_rain_at": first_rain_at,
     }
 
@@ -331,11 +340,16 @@ def parse_station_feed(raw: str) -> list:
             station["temperature"] = float(item["temperature"])
         except (KeyError, TypeError, ValueError):
             pass
+        # Only keep wind when both force and direction are valid, so a
+        # station without a direction cannot leave a half-filled entry.
         try:
-            station["windspeed_bft"] = max(0, min(12, int(item["windspeedBft"])))
-            station["winddegrees"] = float(item["winddirectiondegrees"])
+            windspeed_bft = max(0, min(12, int(item["windspeedBft"])))
+            winddegrees = float(item["winddirectiondegrees"])
         except (KeyError, TypeError, ValueError):
             pass
+        else:
+            station["windspeed_bft"] = windspeed_bft
+            station["winddegrees"] = winddegrees
         stations.append(station)
     return stations
 
@@ -479,13 +493,12 @@ def build_weather_icon_html(weather_info: Optional[dict]) -> str:
             f'font-size: 1.5em; line-height: 1;">'
             f'{icon_entity}</span>')
 
-def build_weather_suffix(weather_info: Optional[dict], text_mode: str) -> Tuple[str, str]:
+def build_weather_suffix(weather_info: Optional[dict], text_mode: str) -> str:
     if not weather_info:
-        return "", ""
+        return ""
 
     mode = TEXT_DEVICE_MODES.get(text_mode, TEXT_DEVICE_MODES["temp_desc_logo_wind"])
     html_sections = []
-    text_sections = []
 
     temperature = weather_info.get("temperature")
     if temperature is not None:
@@ -495,51 +508,46 @@ def build_weather_suffix(weather_info: Optional[dict], text_mode: str) -> Tuple[
             temp_value = None
         if temp_value is not None:
             html_sections.append(f"{fmt_display(temp_value)}\u00b0C")
-            text_sections.append(f"{fmt_display(temp_value)} C")
 
     weatherdescription = str(weather_info.get("weatherdescription") or "").strip()
-    icon_html = build_weather_icon_html(weather_info)
     wind_text = build_wind_text(weather_info)
 
     if mode["description"] and weatherdescription:
         html_sections.append(html.escape(weatherdescription))
-        text_sections.append(weatherdescription)
 
     if mode["wind"] and wind_text:
         html_sections.append(html.escape(wind_text))
-        text_sections.append(wind_text)
 
-    if mode["icon"] and icon_html:
-        html_sections.append(icon_html)
+    if mode["icon"]:
+        icon_html = build_weather_icon_html(weather_info)
+        if icon_html:
+            html_sections.append(icon_html)
 
-    return f" {GREEN_DOT} ".join(html_sections), " - ".join(text_sections)
+    return f" {GREEN_DOT} ".join(html_sections)
 
-def append_weather_to_status(status_html: str, status_log: str, weather_info: Optional[dict], text_mode: str) -> Tuple[str, str]:
-    suffix_html, suffix_log = build_weather_suffix(weather_info, text_mode)
+def append_weather_to_status(status_html: str, weather_info: Optional[dict], text_mode: str) -> str:
+    suffix_html = build_weather_suffix(weather_info, text_mode)
     if suffix_html:
         status_html = f"{status_html}&nbsp; {GREEN_DOT} {suffix_html}"
-    if suffix_log:
-        status_log = f"{status_log} - {suffix_log}"
-    return status_html, status_log
+    return status_html
 
-def build_status_text(p: dict, language: str):
+def build_status_text(p: dict, language: str) -> str:
     texts = LANGUAGE_TEXTS.get(language, LANGUAGE_TEXTS["NL"])
+    unit = texts["unit"]
 
     if p["max_now_raw"] > 0:
         mm_max_arg = p["mm_max"] if p["mm_max"] > p["mm_now"] else None
-        return build_status(texts["raining_now"], p["mm_now"], mm_max_arg, texts["range_word"])
+        return build_status(texts["raining_now"], p["mm_now"], mm_max_arg, texts["range_word"], unit)
 
     if p["max_soon_raw"] > 0:
         mm_max_arg = p["mm_max"] if p["mm_max"] > p["mm_soon"] else None
-        return build_status(texts["rain_expected"], p["mm_soon"], mm_max_arg, texts["range_word"])
+        return build_status(texts["rain_expected"], p["mm_soon"], mm_max_arg, texts["range_word"], unit)
 
     if p["first_rain_at"]:
-        html = (f"<font color='yellow'>{fmt(p['mm_max'])} mm/u</font> {texts['rain_expected_at']} "
+        return (f"<font color='yellow'>{fmt(p['mm_max'])} {unit}</font> {texts['rain_expected_at']} "
                 f"<font color='yellow'>{p['first_rain_at']}</font>")
-        text = f"{fmt(p['mm_max'])} mm/u {texts['rain_expected_at']} {p['first_rain_at']}"
-        return html, text
 
-    return texts["dry_for_now"], texts["dry_for_now"]
+    return texts["dry_for_now"]
 
 class BasePlugin:
 
@@ -558,7 +566,13 @@ class BasePlugin:
         self._text_mode = "temp_desc_logo_wind"
         self._debug     = False
         self._lock      = threading.Lock()
+        self._fetch_in_progress = False
+        self._stop_event = threading.Event()
+        self._fetch_thread = None
         self._weather_info = None
+        self._weather_time = 0.0
+        self._prev_rain_values = None
+        self._prev_rain_time = 0.0
         self.imageID = 0
         self.message_queue = queue.Queue()
 
@@ -623,6 +637,7 @@ class BasePlugin:
                 Domoticz.Log(f"Icon applied to device '{device.Name}'.")
 
     def onStart(self):
+        self._stop_event.clear()
         self._debug = self._read_migrated_boolean_parameter("EnableDebug", "Mode6", False, extra_truthy=("Debug",))
         self._language = str(self._read_migrated_parameter("Language", "Mode4", "NL"))
         if self._language not in LANGUAGE_TEXTS:
@@ -677,6 +692,12 @@ class BasePlugin:
         self._fetch_async(fetch_weather=True)
 
     def onStop(self):
+        self._stop_event.set()
+        thread = self._fetch_thread
+        if thread is not None and thread.is_alive():
+            Domoticz.Debug("Waiting for the Buienradar fetch to finish.")
+            thread.join(timeout=15)
+        self._fetch_thread = None
         Domoticz.Log("Plugin stopped")
 
     def onHeartbeat(self):
@@ -690,6 +711,7 @@ class BasePlugin:
                 weather_info = msg["weather_info"]
                 if weather_info is not None:
                     self._weather_info = weather_info
+                    self._weather_time = time.monotonic()
                     if self._debug:
                         Domoticz.Debug(
                             "Weather info: "
@@ -699,7 +721,7 @@ class BasePlugin:
                             f"windspeed_bft={weather_info.get('windspeed_bft', '')}"
                         )
 
-                self._process(msg["data"], self._weather_info)
+                self._process(msg["data"], self._current_weather_info())
 
         if self._lat is None or self._lon is None:
             # Location isn't known yet (e.g. Domoticz Settings["Location"] was
@@ -726,6 +748,18 @@ class BasePlugin:
             if fetch_weather:
                 self._weather_ticks = 0
             self._fetch_async(fetch_weather)
+
+    def _current_weather_info(self) -> Optional[dict]:
+        """The last station data, or None once it is older than WEATHER_MAX_AGE
+        (e.g. while the JSON feed keeps failing), so stale weather is not shown."""
+        if self._weather_info is None:
+            return None
+        if time.monotonic() - self._weather_time > WEATHER_MAX_AGE:
+            if self._debug:
+                Domoticz.Debug("Weather info is older than "
+                               f"{WEATHER_MAX_AGE // 60} min - not shown.")
+            return None
+        return self._weather_info
 
     def _resolve_location(self) -> bool:
         manual_lat_raw = self._read_migrated_parameter("Latitude", "Mode1", "")
@@ -769,13 +803,35 @@ class BasePlugin:
         return lat, lon
 
     def _fetch_async(self, fetch_weather: bool = True):
-        t = threading.Thread(target=self._fetch_and_update, args=(fetch_weather,), daemon=True)
-        t.start()
+        if self._stop_event.is_set():
+            return
+        with self._lock:
+            if self._fetch_in_progress:
+                # A slow fetch (retries) is still running: skip this cycle
+                # instead of letting an older result overwrite a newer one.
+                if self._debug:
+                    Domoticz.Debug("Previous fetch still running - skipping this poll.")
+                return
+            self._fetch_in_progress = True
+        self._fetch_thread = threading.Thread(
+            target=self._fetch_worker, args=(fetch_weather,),
+            name="WeatherInfo-Fetch", daemon=True)
+        self._fetch_thread.start()
+
+    def _fetch_worker(self, fetch_weather: bool):
+        """Background thread: never calls the Domoticz API, only the queue."""
+        try:
+            self._fetch_and_update(fetch_weather)
+        except Exception as e:
+            self.message_queue.put({"type": "error", "msg": f"Unexpected error while fetching Buienradar data: {e!r}"})
+        finally:
+            with self._lock:
+                self._fetch_in_progress = False
 
     def _fetch_and_update(self, fetch_weather: bool = True):
         url = BUIENRADAR_URL.format(lat=self._lat, lon=self._lon)
         try:
-            data = http_get_with_retry(url, timeout=10)
+            data = http_get_with_retry(url, timeout=10, stop_event=self._stop_event)
         except urllib.error.HTTPError as e:
             self.message_queue.put({"type": "error", "msg": f"Buienradar HTTP error (status code: {e.code})"})
             return
@@ -803,7 +859,7 @@ class BasePlugin:
 
     def _fetch_weather_info(self) -> Optional[dict]:
         try:
-            raw = http_get_with_retry(BUIENRADAR_FEED_URL, timeout=10)
+            raw = http_get_with_retry(BUIENRADAR_FEED_URL, timeout=10, stop_event=self._stop_event)
         except urllib.error.HTTPError as e:
             self.message_queue.put({"type": "error", "msg": f"Buienradar weather feed HTTP error (status code: {e.code})"})
             return None
@@ -824,13 +880,24 @@ class BasePlugin:
 
     def _process(self, data: str, weather_info: Optional[dict]):
         p = parse_buienradar(data)
-        status_html, status_log = build_status_text(p, self._language)
-        status_html, status_log = append_weather_to_status(
-            status_html,
-            status_log,
+        status_html = append_weather_to_status(
+            build_status_text(p, self._language),
             apply_rain_override(weather_info, p["mm_now"], self._language),
             self._text_mode
         )
+
+        # Rain since the previous update, estimated from the forecast made at
+        # that update over the minutes that actually passed (max 2 hours).
+        # The first update after a (re)start adds nothing, so restarts and
+        # skipped polls are no longer counted twice or lost.
+        now = time.monotonic()
+        rain_increment = 0.0
+        elapsed_minutes = 0.0
+        if self._prev_rain_values is not None:
+            elapsed_minutes = min(RAIN_FORECAST_MINUTES, (now - self._prev_rain_time) / 60)
+            rain_increment = rain_amount_for_interval(self._prev_rain_values, elapsed_minutes)
+        self._prev_rain_values = p["rain_values"]
+        self._prev_rain_time = now
 
         if UNIT_RAIN in Devices:
             rain_dev = Devices[UNIT_RAIN]
@@ -841,13 +908,12 @@ class BasePlugin:
             except ValueError:
                 current_rate, current_total = 0.0, 0.0
 
-            rain_increment = rain_amount_for_interval(p["rain_values"], self._interval)
             new_rate       = round(p["mm_now"] * 100)
             new_total      = current_total + rain_increment
 
             if self._debug:
                 Domoticz.Debug(f"Rain calc: now={fmt(p['mm_now'])} mm/u, "
-                               f"interval={self._interval} min, "
+                               f"elapsed={elapsed_minutes:.1f} min, "
                                f"add={rain_increment:.3f} mm, total={new_total:.2f} mm")
 
             new_svalue     = f"{new_rate:.0f};{new_total:.2f}"

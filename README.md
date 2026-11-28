@@ -104,3 +104,11 @@ cd /home/domoticz/plugins/Rain_Forecast
 git pull
 sudo systemctl restart domoticz
 ```
+
+## Tests
+
+The tests run without Domoticz (they use a small fake Domoticz module and fake Buienradar data):
+
+```bash
+python3 -m unittest discover tests
+```
