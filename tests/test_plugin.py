@@ -218,5 +218,66 @@ class PluginFlowTest(unittest.TestCase):
         self.assertTrue(any("Invalid latitude" in e for e in fake_domoticz.errors()))
 
 
+class LowPriorityFixesTest(unittest.TestCase):
+    def test_decimal_separator_follows_language(self):
+        p = plugin.parse_buienradar(raintext([120, 110] + [0] * 22))
+        self.assertIn("2.2 mm/h", plugin.build_status_text(p, "EN"))
+        self.assertIn("2,2 mm/u", plugin.build_status_text(p, "NL"))
+        weather = {"temperature": 7.5}
+        self.assertIn("7.5\u00b0C", plugin.append_weather_to_status("x", weather, "temp", "EN"))
+        self.assertIn("7,5\u00b0C", plugin.append_weather_to_status("x", weather, "temp", "NL"))
+
+    def test_no_font_tags(self):
+        for values in ([120, 110] + [0] * 22, [0] * 6 + [100] + [0] * 17):
+            text = plugin.build_status_text(plugin.parse_buienradar(raintext(values)), "NL")
+            self.assertNotIn("<font", text)
+            self.assertIn('<span style="color:yellow;">', text)
+
+    def test_user_agent_is_sent(self):
+        seen = {}
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b"ok"
+
+        def fake_urlopen(request, timeout=10):
+            seen["ua"] = request.get_header("User-agent")
+            return Response()
+
+        original = plugin.urllib.request.urlopen
+        plugin.urllib.request.urlopen = fake_urlopen
+        try:
+            self.assertEqual(plugin.http_get_with_retry("https://example.invalid/"), "ok")
+        finally:
+            plugin.urllib.request.urlopen = original
+        self.assertEqual(seen["ua"], plugin.USER_AGENT)
+
+    def test_location_error_logged_once(self):
+        fake_domoticz.install(dict(PARAMS, Latitude="abc"))
+        p = plugin.BasePlugin()
+        for _ in range(3):
+            self.assertFalse(p._resolve_location())
+        self.assertEqual(len([e for e in fake_domoticz.errors() if "latitude" in e]), 1)
+
+    def test_default_poll_interval_matches_settings(self):
+        fake_domoticz.install({"Language": "NL"})
+        original = plugin.http_get_with_retry
+        plugin.http_get_with_retry = lambda url, **kwargs: raintext([0] * 24) if "raintext" in url else FEED
+        p = plugin.BasePlugin()
+        try:
+            p.onStart()
+            p._fetch_thread.join(5)
+            self.assertEqual(p._interval, 5)
+        finally:
+            p.onStop()
+            plugin.http_get_with_retry = original
+
+
 if __name__ == "__main__":
     unittest.main()

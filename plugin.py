@@ -1,5 +1,5 @@
 """
-<plugin key="WeatherInfo" name="Weather Info" author="MadPatrick" version="1.4.1" externallink="https://buienradar.nl" wikilink="https://github.com/MadPatrick/domoticz_rainforecast">
+<plugin key="WeatherInfo" name="Weather Info" author="MadPatrick" version="1.4.1" externallink="https://buienradar.nl" wikilink="https://github.com/MadPatrick/domoticz_weatherinfo#readme">
     <description>
         <h2>Weather Info (Buienradar)</h2>
         <p><strong>Version:</strong> 1.4.1</p>
@@ -76,6 +76,7 @@ UNIT_TEXT = 2
 UNIT_TEMP = 3
 ICON_ZIP = "weatherinfo_icons.zip"
 ICON_NAME = "weatherinfo"
+USER_AGENT = "Domoticz WeatherInfo plugin (+https://github.com/MadPatrick/domoticz_weatherinfo)"
 RAIN_STEP_MINUTES = 5
 RAIN_FORECAST_MINUTES = 120  # the raintext feed covers the next 2 hours
 # Radar values below 0.1 mm/h (raw < 77) are noise: show them as dry.
@@ -89,6 +90,7 @@ LANGUAGE_TEXTS = {
         "dry_for_now": "Dry for now",
         "range_word": "to",
         "unit": "mm/h",
+        "decimal": ".",
     },
     "NL": {
         "raining_now": "Het regent nu",
@@ -97,6 +99,7 @@ LANGUAGE_TEXTS = {
         "dry_for_now": "Voorlopig droog",
         "range_word": "tot",
         "unit": "mm/u",
+        "decimal": ",",
     },
 }
 
@@ -200,8 +203,13 @@ def raw_to_mm(raw: float) -> float:
 def fmt(value: float, decimals: int = 1) -> str:
     return f"{value:.{decimals}f}"
 
-def fmt_display(value: float, decimals: int = 1) -> str:
-    return fmt(value, decimals).replace(".", ",")
+def fmt_display(value: float, decimals: int = 1, language: str = "NL") -> str:
+    """Number for the text device: decimal comma in NL, point in EN."""
+    decimal = LANGUAGE_TEXTS.get(language, LANGUAGE_TEXTS["NL"])["decimal"]
+    return fmt(value, decimals).replace(".", decimal)
+
+def colored(text: str, color: str = "yellow") -> str:
+    return f'<span style="color:{color};">{text}</span>'
 
 def normalize_coordinate(value: Optional[str]) -> Optional[str]:
     value = (value or "").strip().replace(",", ".")
@@ -230,7 +238,8 @@ def http_get_with_retry(url: str, timeout: int = 10, retries: int = 3, retry_del
     attempt = 1
     while True:
         try:
-            with urllib.request.urlopen(url, timeout=timeout) as resp:
+            request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(request, timeout=timeout) as resp:
                 return resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as e:
             if e.code < 500 or attempt >= retries:
@@ -245,11 +254,12 @@ def http_get_with_retry(url: str, timeout: int = 10, retries: int = 3, retry_del
             time.sleep(retry_delay * attempt)
         attempt += 1
 
-def build_status(prefix: str, mm_now: float, mm_max: Optional[float], range_word: str, unit: str) -> str:
+def build_status(prefix: str, mm_now: float, mm_max: Optional[float], texts: dict, language: str) -> str:
+    unit = texts["unit"]
     if mm_max is not None and mm_max > mm_now:
-        return (f"{prefix} <font color='yellow'>{fmt(mm_now)}</font> {range_word} "
-                f"<font color='yellow'>{fmt(mm_max)} {unit}</font>")
-    return f"{prefix} <font color='yellow'>{fmt(mm_now)} {unit}</font>"
+        return (f"{prefix} {colored(fmt_display(mm_now, 1, language))} {texts['range_word']} "
+                f"{colored(fmt_display(mm_max, 1, language) + ' ' + unit)}")
+    return f"{prefix} {colored(fmt_display(mm_now, 1, language) + ' ' + unit)}"
 
 def rain_amount_for_interval(rain_values, interval_minutes: int) -> float:
     if not rain_values or interval_minutes <= 0:
@@ -493,7 +503,7 @@ def build_weather_icon_html(weather_info: Optional[dict]) -> str:
             f'font-size: 1.5em; line-height: 1;">'
             f'{icon_entity}</span>')
 
-def build_weather_suffix(weather_info: Optional[dict], text_mode: str) -> str:
+def build_weather_suffix(weather_info: Optional[dict], text_mode: str, language: str = "NL") -> str:
     if not weather_info:
         return ""
 
@@ -507,7 +517,7 @@ def build_weather_suffix(weather_info: Optional[dict], text_mode: str) -> str:
         except (TypeError, ValueError):
             temp_value = None
         if temp_value is not None:
-            html_sections.append(f"{fmt_display(temp_value)}\u00b0C")
+            html_sections.append(f"{fmt_display(temp_value, 1, language)}\u00b0C")
 
     weatherdescription = str(weather_info.get("weatherdescription") or "").strip()
     wind_text = build_wind_text(weather_info)
@@ -525,27 +535,27 @@ def build_weather_suffix(weather_info: Optional[dict], text_mode: str) -> str:
 
     return f" {GREEN_DOT} ".join(html_sections)
 
-def append_weather_to_status(status_html: str, weather_info: Optional[dict], text_mode: str) -> str:
-    suffix_html = build_weather_suffix(weather_info, text_mode)
+def append_weather_to_status(status_html: str, weather_info: Optional[dict], text_mode: str,
+                             language: str = "NL") -> str:
+    suffix_html = build_weather_suffix(weather_info, text_mode, language)
     if suffix_html:
         status_html = f"{status_html}&nbsp; {GREEN_DOT} {suffix_html}"
     return status_html
 
 def build_status_text(p: dict, language: str) -> str:
     texts = LANGUAGE_TEXTS.get(language, LANGUAGE_TEXTS["NL"])
-    unit = texts["unit"]
 
     if p["max_now_raw"] > 0:
         mm_max_arg = p["mm_max"] if p["mm_max"] > p["mm_now"] else None
-        return build_status(texts["raining_now"], p["mm_now"], mm_max_arg, texts["range_word"], unit)
+        return build_status(texts["raining_now"], p["mm_now"], mm_max_arg, texts, language)
 
     if p["max_soon_raw"] > 0:
         mm_max_arg = p["mm_max"] if p["mm_max"] > p["mm_soon"] else None
-        return build_status(texts["rain_expected"], p["mm_soon"], mm_max_arg, texts["range_word"], unit)
+        return build_status(texts["rain_expected"], p["mm_soon"], mm_max_arg, texts, language)
 
     if p["first_rain_at"]:
-        return (f"<font color='yellow'>{fmt(p['mm_max'])} {unit}</font> {texts['rain_expected_at']} "
-                f"<font color='yellow'>{p['first_rain_at']}</font>")
+        return (f"{colored(fmt_display(p['mm_max'], 1, language) + ' ' + texts['unit'])} "
+                f"{texts['rain_expected_at']} {colored(p['first_rain_at'])}")
 
     return texts["dry_for_now"]
 
@@ -554,7 +564,8 @@ class BasePlugin:
     def __init__(self):
         self._lat       = "52.37"
         self._lon       = "4.90"
-        self._interval  = 10
+        self._interval  = 5
+        self._location_error_logged = False
         self._heartbeat = 30
         self._ticks     = 0
         self._weather_ticks = 0
@@ -677,9 +688,9 @@ class BasePlugin:
 
     def _start_polling(self):
         try:
-            self._interval = max(1, int(self._read_migrated_parameter("PollInterval", "Mode3", "10")))
+            self._interval = max(1, int(self._read_migrated_parameter("PollInterval", "Mode3", "5")))
         except ValueError:
-            self._interval = 10
+            self._interval = 5
 
         Domoticz.Heartbeat(self._heartbeat)
 
@@ -712,14 +723,13 @@ class BasePlugin:
                 if weather_info is not None:
                     self._weather_info = weather_info
                     self._weather_time = time.monotonic()
-                    if self._debug:
-                        Domoticz.Debug(
-                            "Weather info: "
-                            f"temperature={weather_info.get('temperature', '')}, "
-                            f"weatherdescription={weather_info.get('weatherdescription', '')}, "
-                            f"winddirection={weather_info.get('winddirection', '')}, "
-                            f"windspeed_bft={weather_info.get('windspeed_bft', '')}"
-                        )
+                    Domoticz.Debug(
+                        "Weather info: "
+                        f"temperature={weather_info.get('temperature', '')}, "
+                        f"weatherdescription={weather_info.get('weatherdescription', '')}, "
+                        f"winddirection={weather_info.get('winddirection', '')}, "
+                        f"windspeed_bft={weather_info.get('windspeed_bft', '')}"
+                    )
 
                 self._process(msg["data"], self._current_weather_info())
 
@@ -755,9 +765,8 @@ class BasePlugin:
         if self._weather_info is None:
             return None
         if time.monotonic() - self._weather_time > WEATHER_MAX_AGE:
-            if self._debug:
-                Domoticz.Debug("Weather info is older than "
-                               f"{WEATHER_MAX_AGE // 60} min - not shown.")
+            Domoticz.Debug("Weather info is older than "
+                           f"{WEATHER_MAX_AGE // 60} min - not shown.")
             return None
         return self._weather_info
 
@@ -767,11 +776,8 @@ class BasePlugin:
         manual_lat, lat_error = parse_manual_coordinate(manual_lat_raw, "latitude (lat)")
         manual_lon, lon_error = parse_manual_coordinate(manual_lon_raw, "longitude (lon)")
 
-        if lat_error:
-            Domoticz.Error(lat_error)
-            return False
-        if lon_error:
-            Domoticz.Error(lon_error)
+        if lat_error or lon_error:
+            self._location_error(lat_error or lon_error)
             return False
 
         domoticz_lat, domoticz_lon = self._read_domoticz_location()
@@ -781,12 +787,22 @@ class BasePlugin:
         self._lon_source = "manual" if manual_lon else "Domoticz"
 
         if not self._lat or not self._lon:
-            Domoticz.Error(
+            self._location_error(
                 "No valid location found. Check lat/lon in Domoticz or in the plugin settings."
             )
             return False
 
+        self._location_error_logged = False
         return True
+
+    def _location_error(self, message: str):
+        """Log a location problem once as an error; the periodic retries that
+        follow only log it as debug, so the log does not fill up."""
+        if self._location_error_logged:
+            Domoticz.Debug(message)
+        else:
+            Domoticz.Error(message)
+            self._location_error_logged = True
 
     def _read_domoticz_location(self) -> Tuple[Optional[str], Optional[str]]:
         try:
@@ -809,8 +825,7 @@ class BasePlugin:
             if self._fetch_in_progress:
                 # A slow fetch (retries) is still running: skip this cycle
                 # instead of letting an older result overwrite a newer one.
-                if self._debug:
-                    Domoticz.Debug("Previous fetch still running - skipping this poll.")
+                Domoticz.Debug("Previous fetch still running - skipping this poll.")
                 return
             self._fetch_in_progress = True
         self._fetch_thread = threading.Thread(
@@ -883,7 +898,8 @@ class BasePlugin:
         status_html = append_weather_to_status(
             build_status_text(p, self._language),
             apply_rain_override(weather_info, p["mm_now"], self._language),
-            self._text_mode
+            self._text_mode,
+            self._language,
         )
 
         # Rain since the previous update, estimated from the forecast made at
@@ -911,24 +927,23 @@ class BasePlugin:
             new_rate       = round(p["mm_now"] * 100)
             new_total      = current_total + rain_increment
 
-            if self._debug:
-                Domoticz.Debug(f"Rain calc: now={fmt(p['mm_now'])} mm/u, "
-                               f"elapsed={elapsed_minutes:.1f} min, "
-                               f"add={rain_increment:.3f} mm, total={new_total:.2f} mm")
+            Domoticz.Debug(f"Rain calc: now={fmt(p['mm_now'])} mm/u, "
+                           f"elapsed={elapsed_minutes:.1f} min, "
+                           f"add={rain_increment:.3f} mm, total={new_total:.2f} mm")
 
             new_svalue     = f"{new_rate:.0f};{new_total:.2f}"
             current_svalue = f"{current_rate:.0f};{current_total:.2f}"
 
             if new_svalue != current_svalue:
                 rain_dev.Update(nValue=0, sValue=new_svalue)
-        elif self._debug:
+        else:
             Domoticz.Debug(f"Skipping rain update - device unit {UNIT_RAIN} not found.")
 
         if UNIT_TEXT in Devices:
             text_dev = Devices[UNIT_TEXT]
             if text_dev.sValue != status_html:
                 text_dev.Update(nValue=0, sValue=status_html)
-        elif self._debug:
+        else:
             Domoticz.Debug(f"Skipping text update - device unit {UNIT_TEXT} not found.")
 
         if weather_info and weather_info.get("temperature") is not None:
@@ -936,16 +951,14 @@ class BasePlugin:
 
     def _process_temperature(self, temperature: float):
         if UNIT_TEMP not in Devices:
-            if self._debug:
-                Domoticz.Debug(f"Skipping temperature update - device unit {UNIT_TEMP} not found.")
+            Domoticz.Debug(f"Skipping temperature update - device unit {UNIT_TEMP} not found.")
             return
 
         temp_dev = Devices[UNIT_TEMP]
         new_svalue = fmt(temperature, 1)
         if temp_dev.sValue != new_svalue:
             temp_dev.Update(nValue=0, sValue=new_svalue)
-            if self._debug:
-                Domoticz.Debug(f"Temperature updated: {new_svalue} C")
+            Domoticz.Debug(f"Temperature updated: {new_svalue} C")
 
 _plugin = BasePlugin()
 
