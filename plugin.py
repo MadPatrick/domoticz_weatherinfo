@@ -1,8 +1,8 @@
 """
-<plugin key="WeatherInfo" name="Weather Info" author="MadPatrick" version="1.4.1" externallink="https://buienradar.nl" wikilink="https://github.com/MadPatrick/domoticz_weatherinfo#readme">
+<plugin key="WeatherInfo" name="Weather Info" author="MadPatrick" version="1.4.2" externallink="https://buienradar.nl" wikilink="https://github.com/MadPatrick/domoticz_weatherinfo#readme">
     <description>
         <h2>Weather Info (Buienradar)</h2>
-        <p><strong>Version:</strong> 1.4.1</p>
+        <p><strong>Version:</strong> 1.4.2</p>
         <p>Retrieves the upcoming rainfall forecast and the current weather conditions
         (nearest weather station) from Buienradar, and updates three Domoticz devices:</p>
         <ul>
@@ -152,6 +152,14 @@ WEATHER_DESCRIPTIONS_EN = {
     "q": "Rain", "w": "Rain", "g": "Thunderstorms possible",
     "s": "Thunderstorms possible", "t": "Heavy snow", "u": "Light snow",
     "v": "Light snow",
+}
+# English description by icon shape, for icon codes without an entry above
+# (the Dutch station text would otherwise show up in English).
+SHAPE_DESCRIPTIONS_EN = {
+    "sun": "Clear", "moon": "Clear", "sun_cloud": "Partly cloudy",
+    "moon_cloud": "Partly cloudy", "cloud": "Cloudy", "fog": "Fog",
+    "rain_cloud": "Rain", "sun_rain_cloud": "Light rain", "snow": "Snow",
+    "lightning": "Thunderstorms",
 }
 RAIN_DESCRIPTIONS = {
     "NL": ("Lichte regen", "Regen", "Zware regen"),
@@ -353,7 +361,7 @@ def parse_station_feed(raw: str) -> list:
         # Only keep wind when both force and direction are valid, so a
         # station without a direction cannot leave a half-filled entry.
         try:
-            windspeed_bft = max(0, min(12, int(item["windspeedBft"])))
+            windspeed_bft = max(0, min(12, int(float(item["windspeedBft"]))))
             winddegrees = float(item["winddirectiondegrees"])
         except (KeyError, TypeError, ValueError):
             pass
@@ -388,7 +396,11 @@ def pick_weather_info(stations: list, lat: float, lon: float, language: str,
     letter = code[:1]
     description = nearest["description"]
     if language == "EN":
-        description = WEATHER_DESCRIPTIONS_EN.get(letter, description)
+        if letter in WEATHER_DESCRIPTIONS_EN:
+            description = WEATHER_DESCRIPTIONS_EN[letter]
+        elif description:
+            shape = map_weather_icon_shape(description, not (len(code) == 2 and code[0] == code[1]))[0]
+            description = SHAPE_DESCRIPTIONS_EN.get(shape, "")
     info = {
         "station": nearest["name"],
         "icon_code": code,
@@ -584,6 +596,7 @@ class BasePlugin:
         self._weather_time = 0.0
         self._prev_rain_values = None
         self._prev_rain_time = 0.0
+        self._rain_total = None
         self.imageID = 0
         self.message_queue = queue.Queue()
 
@@ -616,7 +629,10 @@ class BasePlugin:
         return f"lat={self._lat_source}, lon={self._lon_source}"
 
     def _load_device_icon(self):
-        creating_new_icon = ICON_NAME not in Images
+        if ICON_NAME in Images:
+            self.imageID = Images[ICON_NAME].ID
+            Domoticz.Log(f"Icons found in database (ImageID={self.imageID}).")
+            return
 
         try:
             Domoticz.Image(ICON_ZIP).Create()
@@ -626,10 +642,7 @@ class BasePlugin:
 
         if ICON_NAME in Images:
             self.imageID = Images[ICON_NAME].ID
-            if creating_new_icon:
-                Domoticz.Log("Icons created and loaded.")
-            else:
-                Domoticz.Log(f"Icons found in database (ImageID={self.imageID}).")
+            Domoticz.Log("Icons created and loaded.")
         else:
             Domoticz.Error(f"Unable to load icon pack '{ICON_ZIP}'")
 
@@ -658,6 +671,9 @@ class BasePlugin:
             self._text_mode = "temp_desc_logo_wind"
         if self._debug:
             Domoticz.Debugging(1)
+        # Set before the location check, so the location retry interval is
+        # counted in the right heartbeat.
+        Domoticz.Heartbeat(self._heartbeat)
 
         self._load_device_icon()
 
@@ -924,8 +940,14 @@ class BasePlugin:
             except ValueError:
                 current_rate, current_total = 0.0, 0.0
 
+            # Keep the unrounded total: adding a small increment to the
+            # rounded device value every update would round light rain away.
+            if self._rain_total is None or abs(self._rain_total - current_total) >= 0.01:
+                self._rain_total = current_total
+            self._rain_total += rain_increment
+
             new_rate       = round(p["mm_now"] * 100)
-            new_total      = current_total + rain_increment
+            new_total      = self._rain_total
 
             Domoticz.Debug(f"Rain calc: now={fmt(p['mm_now'])} mm/u, "
                            f"elapsed={elapsed_minutes:.1f} min, "
