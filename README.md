@@ -81,6 +81,10 @@ Buienradar gives a forecast, not a measurement. At every update the plugin adds
 the rain that the previous forecast predicted for the minutes that have passed
 since then (at most 2 hours). The first update after a (re)start adds nothing.
 So the total is an estimate based on the radar.
+The plugin keeps the unrounded total, so light rain is not rounded away at each update.
+
+The temperature device is only updated while the station data is less than an hour old;
+after that Domoticz shows it as timed out (red) until new data arrives.
 
 ## Troubleshooting
 

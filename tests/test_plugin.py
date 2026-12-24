@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -277,6 +278,58 @@ class LowPriorityFixesTest(unittest.TestCase):
         finally:
             p.onStop()
             plugin.http_get_with_retry = original
+
+
+
+class ReviewDecemberTest(unittest.TestCase):
+    def setUp(self):
+        fake_domoticz.install(dict(PARAMS))
+
+    def test_unknown_icon_code_gets_english_description(self):
+        feed = station_feed(station("A", 52.37, 4.90, iconurl="x/h.png",
+                                    weatherdescription="Zware regen"))
+        info = plugin.pick_weather_info(plugin.parse_station_feed(feed), 52.37, 4.90, "EN")
+        self.assertEqual(info["weatherdescription"], "Rain")
+
+    def test_wind_force_as_float_string(self):
+        feed = station_feed(station("A", 52.37, 4.90, windspeedBft="3.0",
+                                    winddirectiondegrees="90"))
+        self.assertEqual(plugin.parse_station_feed(feed)[0]["windspeed_bft"], 3)
+
+    def test_light_rain_is_not_rounded_away(self):
+        p = plugin.BasePlugin()
+        plugin.Domoticz.Device(Name="Rainfall", Unit=plugin.UNIT_RAIN).Create()
+        data = raintext([69] * 24)  # ~0.05 mm/h, below the "dry" threshold
+        p._process(data, None)
+        for _ in range(12):  # one hour of 5-minute updates
+            p._prev_rain_time -= 5 * 60
+            p._process(data, None)
+        total = float(builtins.Devices[plugin.UNIT_RAIN].sValue.split(";")[1])
+        expected = plugin.raw_to_mm(69)
+        self.assertAlmostEqual(total, expected, delta=0.006)
+        self.assertGreater(total, 0)
+
+    def test_heartbeat_set_without_location(self):
+        calls = []
+        patcher = mock.patch.object(plugin.Domoticz, "Heartbeat", calls.append)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        builtins.Settings["Location"] = ""
+        p = plugin.BasePlugin()
+        p.onStart()
+        self.assertEqual(calls, [p._heartbeat])
+
+    def test_existing_icon_is_not_created_again(self):
+        created = []
+        patcher = mock.patch.object(
+            plugin.Domoticz, "Image",
+            lambda name: type("I", (), {"Create": lambda s: created.append(name)})())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        builtins.Images[plugin.ICON_NAME] = type("Img", (), {"ID": 7})()
+        p = plugin.BasePlugin()
+        p._load_device_icon()
+        self.assertEqual((created, p.imageID), ([], 7))
 
 
 if __name__ == "__main__":
