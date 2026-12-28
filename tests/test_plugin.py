@@ -63,6 +63,24 @@ class StationFeedTest(unittest.TestCase):
         self.assertEqual(info["temperature"], 5.0)
         self.assertEqual((info["windspeed_bft"], info["winddirection"]), (4, "Z"))
 
+    def test_station_without_sun_sensor_skipped_for_sky(self):
+        feed = station_feed(
+            station("Geulhaven", 52.37, 4.90, iconurl="x/c.png", weatherdescription="Zwaar bewolkt",
+                    temperature=10, windspeedBft=5, winddirectiondegrees=315),
+            station("Hoek", 52.45, 4.90, iconurl="x/a.png", weatherdescription="Vrijwel onbewolkt",
+                    sunpower=225, temperature=9),
+        )
+        info = plugin.pick_weather_info(plugin.parse_station_feed(feed), 52.37, 4.90, "NL")
+        self.assertEqual(info["icon_code"], "a")
+        self.assertEqual(info["station"], "Hoek")
+        self.assertEqual(info["temperature"], 10.0)
+        self.assertEqual(info["winddirection"], "NW")
+
+    def test_no_sky_station_falls_back_to_nearest(self):
+        feed = station_feed(station("A", 52.37, 4.90, iconurl="x/c.png", weatherdescription="Zwaar bewolkt"))
+        info = plugin.pick_weather_info(plugin.parse_station_feed(feed), 52.37, 4.90, "NL")
+        self.assertEqual(info["icon_code"], "c")
+
     def test_no_station_in_range(self):
         self.assertIsNone(plugin.pick_weather_info(plugin.parse_station_feed(FEED), 40.0, 0.0, "EN"))
 
