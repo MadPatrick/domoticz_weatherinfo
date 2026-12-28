@@ -1,8 +1,8 @@
 """
-<plugin key="WeatherInfo" name="Weather Info" author="MadPatrick" version="1.4.2" externallink="https://buienradar.nl" wikilink="https://github.com/MadPatrick/domoticz_weatherinfo#readme">
+<plugin key="WeatherInfo" name="Weather Info" author="MadPatrick" version="1.4.3" externallink="https://buienradar.nl" wikilink="https://github.com/MadPatrick/domoticz_weatherinfo#readme">
     <description>
         <h2>Weather Info (Buienradar)</h2>
-        <p><strong>Version:</strong> 1.4.2</p>
+        <p><strong>Version:</strong> 1.4.3</p>
         <p>Retrieves the upcoming rainfall forecast and the current weather conditions
         (nearest weather station) from Buienradar, and updates three Domoticz devices:</p>
         <ul>
@@ -354,6 +354,9 @@ def parse_station_feed(raw: str) -> list:
         code = extract_icon_code(str(item.get("iconurl") or ""))
         station["icon_code"] = code if re.fullmatch(r"[a-z]{1,2}", code) else ""
         station["description"] = str(item.get("weatherdescription") or "").strip()
+        # Stations without a sun sensor have no cloud observation; Buienradar
+        # then always reports "c" (zwaar bewolkt) for them.
+        station["observes_sky"] = item.get("sunpower") is not None
         try:
             station["temperature"] = float(item["temperature"])
         except (KeyError, TypeError, ValueError):
@@ -381,8 +384,11 @@ def pick_weather_info(stations: list, lat: float, lon: float, language: str,
                       max_km: float = MAX_STATION_KM) -> Optional[dict]:
     """Current weather from the nearest station within max_km.
 
-    The nearest station gives description and icon; a value it does not
-    measure (temperature, wind) comes from the nearest station that does.
+    The nearest station that observes the sky (has a sun sensor) gives
+    description and icon; stations without one always report "zwaar
+    bewolkt". When no station in range observes the sky, the nearest one is
+    used. A value a station does not measure (temperature, wind) comes from
+    the nearest station that does.
     """
     ranked = sorted(
         ((distance_km(lat, lon, s["lat"], s["lon"]), s) for s in stations),
@@ -391,7 +397,7 @@ def pick_weather_info(stations: list, lat: float, lon: float, language: str,
     ranked = [item for item in ranked if item[0] <= max_km]
     if not ranked:
         return None
-    nearest = ranked[0][1]
+    nearest = next((s for _, s in ranked if s.get("observes_sky")), ranked[0][1])
     code = nearest["icon_code"]
     letter = code[:1]
     description = nearest["description"]
